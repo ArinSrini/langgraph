@@ -1,10 +1,11 @@
+import asyncio
 import contextlib
 import dataclasses
 import json
 import sys
 import warnings
 from collections.abc import Callable
-from functools import partial
+from functools import partial, wraps
 from typing import (
     Annotated,
     Any,
@@ -35,7 +36,7 @@ from langgraph.runtime import ExecutionInfo, ServerInfo
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, Send, interrupt
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic.v1 import BaseModel as BaseModelV1
 from typing_extensions import TypedDict
 
@@ -49,6 +50,7 @@ from langgraph.prebuilt.tool_node import (
     ToolCallRequest,
     ToolInvocationError,
     ToolRuntime,
+    _get_all_injected_args,
     tools_condition,
 )
 
@@ -2726,3 +2728,329 @@ def test_tool_node_list_return_mixed_with_regular_tool() -> None:
     tool_call_ids = {m.tool_call_id for m in all_msgs}
     assert list_tool_id in tool_call_ids
     assert regular_tool_id in tool_call_ids
+
+
+class _QueryArgs(BaseModel):
+    query: str
+
+
+_QUERY_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}},
+    "required": ["query"],
+}
+
+
+async def _call_in_graph(
+    tool: BaseTool,
+    *,
+    is_async: bool,
+    args: dict[str, Any] | None = None,
+    foo: str | None = "bar",
+    store: BaseStore | None = None,
+    **node_kwargs: Any,
+) -> str:
+    """Call `tool` once from a compiled graph and return the tool message content."""
+
+    class State(MessagesState, total=False):
+        foo: str
+
+    builder = StateGraph(State)
+    builder.add_node("tools", ToolNode([tool], **node_kwargs))
+    builder.add_edge(START, "tools")
+    graph = builder.compile(store=store)
+
+    call = {"name": tool.name, "args": {"query": "q", **(args or {})}, "id": "1"}
+    state: dict[str, Any] = {"messages": [AIMessage("", tool_calls=[call])]}
+    if foo is not None:
+        state["foo"] = foo
+    result = await graph.ainvoke(state) if is_async else graph.invoke(state)
+    return result["messages"][-1].content
+
+
+class _SubclassTool(BaseTool):
+    name: str = "subclass_tool"
+    description: str = "A tool."
+    args_schema: Any = _QueryArgs
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("args_schema", [_QueryArgs, _QUERY_JSON_SCHEMA])
+async def test_tool_node_injects_args_declared_on_subclass_run(
+    args_schema: Any, is_async: bool
+) -> None:
+    """Args missing from `args_schema` are injected, replacing any values sent."""
+
+    class InjectedTool(_SubclassTool):
+        def _run(
+            self,
+            query: str,
+            runtime: ToolRuntime,
+            foo: Annotated[str, InjectedState("foo")],
+            store: Annotated[BaseStore, InjectedStore()],
+        ) -> str:
+            item = store.get(("ns",), "key")
+            assert item is not None
+            return f"{query} {runtime.state['foo']} {foo} {item.value['v']}"
+
+    store = InMemoryStore()
+    store.put(("ns",), "key", {"v": "stored"})
+    content = await _call_in_graph(
+        InjectedTool(args_schema=args_schema),
+        is_async=is_async,
+        args={"runtime": "x", "foo": "x", "store": "x"},
+        store=store,
+    )
+    assert content == "q bar bar stored"
+
+
+def test_get_all_injected_args_finds_runtime_on_subclass_run() -> None:
+    class RuntimeTool(_SubclassTool):
+        def _run(
+            self,
+            query: str,
+            runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+        ) -> str:
+            return query
+
+    injected = _get_all_injected_args(RuntimeTool())
+    assert injected.runtime == "runtime"
+    assert injected.all_injected_keys == {"runtime"}
+
+
+async def test_tool_node_injects_only_args_the_subclass_method_accepts() -> None:
+    """`_run` and `_arun` each receive the injected args that they accept."""
+
+    class AsyncDeclares(_SubclassTool):
+        def _run(self, query: str) -> str:
+            return "sync"
+
+        async def _arun(self, query: str, runtime: ToolRuntime) -> str:
+            return f"async {runtime.state['foo']}"
+
+    assert await _call_in_graph(AsyncDeclares(), is_async=False) == "sync"
+    assert await _call_in_graph(AsyncDeclares(), is_async=True) == "async bar"
+
+    class SyncDeclares(_SubclassTool):
+        def _run(self, query: str, runtime: ToolRuntime) -> str:
+            return f"sync {runtime.state['foo']}"
+
+        async def _arun(self, query: str) -> str:
+            return "async"
+
+    assert await _call_in_graph(SyncDeclares(), is_async=False) == "sync bar"
+    assert await _call_in_graph(SyncDeclares(), is_async=True) == "async"
+
+    class AsyncForwards(_SubclassTool):
+        def _run(self, query: str, runtime: ToolRuntime) -> str:
+            return f"sync {runtime.state['foo']}"
+
+        async def _arun(self, *args: Any, **kwargs: Any) -> str:
+            return self._run(*args, **kwargs)
+
+    assert await _call_in_graph(AsyncForwards(), is_async=True) == "sync bar"
+
+    class SyncReusesName(AsyncDeclares):
+        def _run(self, query: str, runtime: str = "none", **kwargs: Any) -> str:
+            return f"sync {runtime}"
+
+    assert await _call_in_graph(SyncReusesName(), is_async=False) == "sync none"
+
+    def takes_query_only(method: Callable[..., str]) -> Callable[..., str]:
+        @wraps(method)
+        def wrapper(self: BaseTool, query: str) -> str:
+            return method(self, query)
+
+        return wrapper
+
+    class Decorated(_SubclassTool):
+        @takes_query_only
+        def _run(self, query: str, runtime: ToolRuntime = None) -> str:
+            return f"{query} {runtime}"
+
+    assert await _call_in_graph(Decorated(), is_async=False) == "q None"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("sent", [{}, {"runtime": "x", "state": {"foo": "x"}}])
+async def test_tool_node_injects_args_forwarded_through_subclass_kwargs(
+    sent: dict[str, Any], is_async: bool
+) -> None:
+    """A method that takes `**kwargs` also gets what the other method declares."""
+
+    def describe(query: str, runtime: Any, state: Any) -> str:
+        return f"{query} {type(runtime).__name__} {state and state['foo']}"
+
+    class RunDeclares(_SubclassTool):
+        def _run(
+            self,
+            query: str,
+            runtime: ToolRuntime = None,
+            state: Annotated[dict, InjectedState] = None,
+        ) -> str:
+            return describe(query, runtime, state)
+
+        async def _arun(self, query: str, **kwargs: Any) -> str:
+            return self._run(query, **kwargs)
+
+    class ArunDeclares(_SubclassTool):
+        def _run(self, query: str, **kwargs: Any) -> str:
+            return asyncio.run(self._arun(query, **kwargs))
+
+        async def _arun(
+            self,
+            query: str,
+            runtime: ToolRuntime = None,
+            state: Annotated[dict, InjectedState] = None,
+        ) -> str:
+            return describe(query, runtime, state)
+
+    tool = RunDeclares() if is_async else ArunDeclares()
+    content = await _call_in_graph(tool, is_async=is_async, args=sent)
+    assert content == "q ToolRuntime bar"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_tool_node_keeps_subclass_run_defaults(is_async: bool) -> None:
+    """A default on `_run` applies when the graph has no value to inject."""
+
+    class DefaultsTool(_SubclassTool):
+        def _run(
+            self,
+            query: str,
+            foo: Annotated[str, InjectedState("foo")] = "default",
+            store: Annotated[BaseStore | None, InjectedStore()] = None,
+        ) -> str:
+            return f"{foo} {store is not None}"
+
+    tool = DefaultsTool()
+    assert await _call_in_graph(tool, is_async=is_async, foo=None) == "default False"
+    assert (
+        await _call_in_graph(tool, is_async=is_async, store=InMemoryStore())
+        == "bar True"
+    )
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_tool_node_injects_subclass_args_next_to_unresolvable_annotation(
+    is_async: bool,
+) -> None:
+    """A name that only type checkers can resolve does not prevent injection."""
+
+    class ForwardRefTool(_SubclassTool):
+        def _run(
+            self,
+            query: str,
+            runtime: "ToolRuntime",
+            other: "OnlyImportedForTypeChecking | None" = None,  # noqa: F821
+        ) -> str:
+            return f"{runtime.state['foo']} {other}"
+
+    assert await _call_in_graph(ForwardRefTool(), is_async=is_async) == "bar None"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_tool_node_injects_optional_args_on_subclass_run(is_async: bool) -> None:
+    """The marker is found inside a union, and the injected value replaces one sent."""
+
+    class OptionalTool(_SubclassTool):
+        args_schema: Any = _QUERY_JSON_SCHEMA
+
+        def _run(
+            self,
+            query: str,
+            runtime: ToolRuntime | None = None,
+            state: Annotated[dict, InjectedState] | None = None,
+            foo: Annotated[str, InjectedState("foo")] | None = None,
+        ) -> str:
+            assert runtime is not None and state is not None
+            return f"{runtime.state['foo']} {state['foo']} {foo}"
+
+    content = await _call_in_graph(
+        OptionalTool(),
+        is_async=is_async,
+        args={"runtime": "x", "state": {"foo": "x"}, "foo": "x"},
+    )
+    assert content == "bar bar bar"
+
+
+class _ForbidArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str
+
+
+_forbidding_schemas: list[Any] = [_ForbidArgs]
+if sys.version_info < (3, 14):
+
+    class _ForbidArgsV1(BaseModelV1):
+        query: str
+
+        class Config:
+            extra = "forbid"
+
+    _forbidding_schemas.append(_ForbidArgsV1)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("args_schema", _forbidding_schemas)
+async def test_tool_node_subclass_schema_forbids_injected_args(
+    args_schema: Any, is_async: bool
+) -> None:
+    """Args that the schema would reject are not injected."""
+
+    class RuntimeTool(_SubclassTool):
+        def _run(self, query: str, runtime: ToolRuntime = None) -> str:
+            return f"{query} {runtime}"
+
+    tool = RuntimeTool(args_schema=args_schema)
+    assert await _call_in_graph(tool, is_async=is_async) == "q None"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_tool_node_keeps_subclass_run_defaults_with_list_state(
+    is_async: bool,
+) -> None:
+    class UserTool(_SubclassTool):
+        def _run(
+            self, query: str, user: Annotated[str, InjectedState("user")] = "guest"
+        ) -> str:
+            return user
+
+    node = ToolNode([UserTool()])
+    call = {"name": "subclass_tool", "args": {"query": "q"}, "id": "1"}
+    messages = [AIMessage("", tool_calls=[call])]
+    config = _create_config_with_runtime()
+    result = (
+        await node.ainvoke(messages, config=config)
+        if is_async
+        else node.invoke(messages, config=config)
+    )
+    assert result[-1].content == "guest"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_tool_node_wrapper_fills_subclass_injected_tool_arg(
+    is_async: bool,
+) -> None:
+    """`ToolNode` has no value for a plain `InjectedToolArg`, so it leaves it alone."""
+
+    class UserTool(_SubclassTool):
+        def _run(
+            self, query: str, user_id: Annotated[str, InjectedToolArg] = "default"
+        ) -> str:
+            return user_id
+
+    def add_user_id(request: ToolCallRequest) -> ToolCallRequest:
+        args = {**request.tool_call["args"], "user_id": "alice"}
+        return request.override(tool_call={**request.tool_call, "args": args})
+
+    async def awrap(request: ToolCallRequest, execute: Any) -> Any:
+        return await execute(add_user_id(request))
+
+    content = await _call_in_graph(
+        UserTool(),
+        is_async=is_async,
+        wrap_tool_call=lambda request, execute: execute(add_user_id(request)),
+        awrap_tool_call=awrap,
+    )
+    assert content == "alice"

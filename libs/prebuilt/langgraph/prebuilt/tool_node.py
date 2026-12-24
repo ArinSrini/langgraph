@@ -42,10 +42,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sys
 from collections.abc import Awaitable, Callable
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
-from types import UnionType
+from functools import partial
+from types import SimpleNamespace, UnionType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -92,6 +94,14 @@ from langgraph.store.base import BaseStore
 from langgraph.types import Command, Send, StreamWriter
 from pydantic import BaseModel, ValidationError
 from typing_extensions import TypeVar, Unpack
+
+if sys.version_info >= (3, 14):
+    from annotationlib import Format
+
+    # Keep going if an annotation uses a type imported only under `TYPE_CHECKING`
+    _signature = partial(inspect.signature, annotation_format=Format.FORWARDREF)
+else:
+    _signature = inspect.signature
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -659,6 +669,7 @@ class _InjectedArgs:
     runtime: str | None
     all_injected_keys: set[str]
     _optional_state_args: set[str]
+    _optional_store: bool = False
 
 
 class ToolNode(RunnableCallable):
@@ -814,6 +825,7 @@ class ToolNode(RunnableCallable):
         super().__init__(self._func, self._afunc, name=name, tags=tags, trace=False)
         self._tools_by_name: dict[str, BaseTool] = {}
         self._injected_args: dict[str, _InjectedArgs] = {}
+        self._async_injected_args: dict[str, _InjectedArgs] = {}
         self._handle_tool_errors = handle_tool_errors
         self._messages_key = messages_key
         self._wrap_tool_call = wrap_tool_call
@@ -825,7 +837,11 @@ class ToolNode(RunnableCallable):
                 tool_ = tool
             self._tools_by_name[tool_.name] = tool_
             # Build injected args mapping once during initialization in a single pass
-            self._injected_args[tool_.name] = _get_all_injected_args(tool_)
+            schema = tool_.get_input_schema()
+            self._injected_args[tool_.name] = _get_all_injected_args(tool_, schema)
+            self._async_injected_args[tool_.name] = _get_all_injected_args(
+                tool_, schema, is_async=True
+            )
 
     @property
     def tools_by_name(self) -> dict[str, BaseTool]:
@@ -1152,7 +1168,9 @@ class ToolNode(RunnableCallable):
             raise TypeError(msg)
 
         # Inject state, store, and runtime right before invocation
-        injected_call = self._inject_tool_args(call, request.runtime, tool)
+        injected_call = self._inject_tool_args(
+            call, request.runtime, tool, is_async=True
+        )
         call_args = {**injected_call, "type": "tool_call"}
 
         try:
@@ -1165,7 +1183,7 @@ class ToolNode(RunnableCallable):
                     # tool argument: fail the run so the interrupt can be answered again.
                     raise
                 # Filter out errors for injected arguments
-                injected = self._injected_args.get(call["name"])
+                injected = self._async_injected_args.get(call["name"])
                 filtered_errors = _filter_validation_errors(exc, injected)
                 # Use original call["args"] without injected values for error reporting
                 raise ToolInvocationError(
@@ -1389,6 +1407,8 @@ class ToolNode(RunnableCallable):
         tool_call: ToolCall,
         tool_runtime: ToolRuntime,
         tool: BaseTool | None = None,
+        *,
+        is_async: bool = False,
     ) -> ToolCall:
         """Inject graph state, store, and runtime into tool call arguments.
 
@@ -1410,6 +1430,7 @@ class ToolNode(RunnableCallable):
             tool: Optional tool instance. When provided, allows injection for
                 dynamically registered tools that are not in self.tools_by_name
                 (e.g., tools added via middleware's wrap_tool_call).
+            is_async: Whether the tool is about to run through `ainvoke`.
 
         Returns:
             A new ToolCall dictionary with the same structure as the input but with
@@ -1423,12 +1444,14 @@ class ToolNode(RunnableCallable):
             This method is called automatically during tool execution. It should not
             be called from outside the `ToolNode`.
         """
-        injected = self._injected_args.get(tool_call["name"])
+        injected = (self._async_injected_args if is_async else self._injected_args).get(
+            tool_call["name"]
+        )
         if not injected and tool is not None:
             # For dynamically registered tools (e.g., added via middleware's
             # wrap_tool_call), compute injected args on-the-fly since they
             # were not present during ToolNode initialization.
-            injected = _get_all_injected_args(tool)
+            injected = _get_all_injected_args(tool, is_async=is_async)
         if not injected:
             return tool_call
 
@@ -1440,7 +1463,11 @@ class ToolNode(RunnableCallable):
             state = tool_runtime.state
             # Handle list state by converting to dict
             if isinstance(state, list):
-                required_fields = list(injected.state.values())
+                required_fields = [
+                    state_field
+                    for tool_arg, state_field in injected.state.items()
+                    if tool_arg not in injected._optional_state_args
+                ] or [None]
                 if (
                     len(required_fields) == 1
                     and required_fields[0] == self._messages_key
@@ -1478,13 +1505,14 @@ class ToolNode(RunnableCallable):
 
         # Inject store
         if injected.store:
-            if tool_runtime.store is None:
+            if tool_runtime.store is not None:
+                injected_args[injected.store] = tool_runtime.store
+            elif not injected._optional_store:
                 msg = (
                     "Cannot inject store into tools with InjectedStore annotations - "
                     "please compile your graph with a store."
                 )
                 raise ValueError(msg)
-            injected_args[injected.store] = tool_runtime.store
 
         # Inject runtime
         if injected.runtime:
@@ -2036,7 +2064,56 @@ def _get_injection_from_type(
     return None
 
 
-def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
+def _get_injected_type(type_: Any) -> Any | None:
+    """Get the part of an annotation that marks injected state, store or runtime.
+
+    The marker may be inside a union, as in `ToolRuntime | None`.
+    """
+    is_union = get_origin(type_) in (Union, UnionType)
+    kinds = (InjectedState, InjectedStore, ToolRuntime)
+    if not is_union and any(_get_injection_from_type(type_, kind) for kind in kinds):
+        return type_
+    parts = get_args(type_) if is_union or get_origin(type_) is Annotated else ()
+    return next(filter(None, map(_get_injected_type, parts)), None)
+
+
+def _get_injected_run_params(
+    tool: BaseTool, *, is_async: bool
+) -> dict[str, inspect.Parameter]:
+    """Get the injected parameters of the method that runs a `BaseTool` subclass."""
+    method, other = (tool._arun, tool._run) if is_async else (tool._run, tool._arun)
+    own = _signature(method).parameters
+    injected: dict[str, inspect.Parameter] = {}
+    if any(param.kind is param.VAR_KEYWORD for param in own.values()):
+        # `**kwargs`, as on `BaseTool._arun`, may be passed on to the other method
+        injected = {k: v for k, v in _injected_params(other).items() if k not in own}
+    return {**injected, **_injected_params(method)}
+
+
+def _injected_params(method: Callable) -> dict[str, inspect.Parameter]:
+    """Get the parameters of `method` that are injected and can be passed by name."""
+    accepted = _signature(method, follow_wrapped=False)
+    injected: dict[str, inspect.Parameter] = {}
+    for name, param in _signature(method).parameters.items():
+        try:
+            # Skip what cannot be passed by name, e.g. if a decorator does not accept it
+            accepted.bind_partial(**{name: None})
+            hints = get_type_hints(
+                SimpleNamespace(__annotations__={name: param.annotation}),
+                globalns=getattr(inspect.unwrap(method), "__globals__", None),
+                include_extras=True,
+            )
+            injected_type = _get_injected_type(hints[name])
+        except Exception:  # e.g. a type imported only under `TYPE_CHECKING`
+            continue
+        if injected_type is not None:
+            injected[name] = param.replace(annotation=injected_type)
+    return injected
+
+
+def _get_all_injected_args(
+    tool: BaseTool, full_schema: Any = None, *, is_async: bool = False
+) -> _InjectedArgs:
     """Extract all injected arguments from tool in a single pass.
 
     This function analyzes both the tool's input schema and function signature
@@ -2044,16 +2121,36 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
 
     Args:
         tool: The tool to analyze for injection requirements.
+        full_schema: The tool's input schema, if the caller already built it.
+        is_async: Whether the tool is about to run through `ainvoke`.
 
     Returns:
         _InjectedArgs structure containing all detected injections.
     """
     # Get annotations from both schema and function signature
-    full_schema = tool.get_input_schema()
+    full_schema = full_schema or tool.get_input_schema()
     schema_annotations = get_all_basemodel_annotations(full_schema)
 
     func = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
-    func_annotations = get_type_hints(func, include_extras=True) if func else {}
+    run_params: dict[str, inspect.Parameter] = {}
+    if func:
+        func_annotations = get_type_hints(func, include_extras=True)
+    else:
+        # A schema that forbids extra fields would reject the injected args
+        config = getattr(full_schema, "model_config", None)
+        extra = full_schema.__config__.extra if config is None else config.get("extra")
+        if extra != "forbid":
+            run_params = _get_injected_run_params(tool, is_async=is_async)
+        func_annotations = {
+            name: param.annotation for name, param in run_params.items()
+        }
+
+    # Args that only the method declares keep its default if there is nothing to inject
+    run_defaults = {
+        name
+        for name, param in run_params.items()
+        if name not in schema_annotations and param.default is not param.empty
+    }
 
     # Combine both annotation sources, preferring schema annotations
     # In the future, we might want to add more restrictions here...
@@ -2065,6 +2162,7 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
     runtime_arg: str | None = None
     all_injected_keys: set[str] = set()
     _optional_state_args: set[str] = set()
+    _optional_store = False
 
     for name, type_ in all_annotations.items():
         # Track all InjectedToolArg-annotated params (including custom subclasses)
@@ -2079,8 +2177,10 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
         if state_inj := _get_injection_from_type(type_, InjectedState):
             if isinstance(state_inj, InjectedState) and state_inj.field:
                 state_args[name] = state_inj.field
-                field_info = full_schema.model_fields.get(name)
-                if field_info and not field_info.is_required():
+                field_info = getattr(full_schema, "model_fields", {}).get(name)
+                if name in run_defaults or (
+                    field_info and not field_info.is_required()
+                ):
                     _optional_state_args.add(name)
             else:
                 state_args[name] = None
@@ -2088,6 +2188,7 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
         # Check for InjectedStore
         if _get_injection_from_type(type_, InjectedStore):
             store_arg = name
+            _optional_store = name in run_defaults
 
         # Check for ToolRuntime
         if _get_injection_from_type(type_, ToolRuntime):
@@ -2099,4 +2200,5 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
         runtime=runtime_arg,
         all_injected_keys=all_injected_keys,
         _optional_state_args=_optional_state_args,
+        _optional_store=_optional_store,
     )
