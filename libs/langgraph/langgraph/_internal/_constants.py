@@ -17,6 +17,8 @@ ERROR_SOURCE_NODE = sys.intern("__error_source_node__")
 # value format in pending writes: `(task_id, ERROR_SOURCE_NODE, node_name: str)`
 NO_WRITES = sys.intern("__no_writes__")
 # marker to signal node didn't write anything
+NEXT_COMMAND = sys.intern("__pregel_next_command")
+# marker between the writes of two `Command`s saved on the same checkpoint
 TASKS = sys.intern("__pregel_tasks")
 # for Send objects returned by nodes/edges, corresponds to PUSH below
 RETURN = sys.intern("__return__")
@@ -127,6 +129,7 @@ RESERVED = {
     ERROR,
     ERROR_SOURCE_NODE,
     NO_WRITES,
+    NEXT_COMMAND,
     SNAPSHOT_BUMPS,
     # reserved config.configurable keys
     CONFIG_KEY_SEND,

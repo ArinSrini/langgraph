@@ -86,7 +86,6 @@ from langgraph._internal._constants import (
     INTERRUPT,
     NS_END,
     NS_SEP,
-    NULL_TASK_ID,
     PUSH,
     TASKS,
 )
@@ -126,6 +125,7 @@ from langgraph.managed.base import ManagedValueSpec
 from langgraph.pregel._algo import (
     PregelTaskWrites,
     _scratchpad,
+    apply_null_writes,
     apply_writes,
     local_read,
     prepare_next_tasks,
@@ -1342,16 +1342,13 @@ class Pregel(
                     config, subgraphs=True
                 )
         # apply pending writes
-        if null_writes := [
-            w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
-        ]:
-            apply_writes(
-                saved.checkpoint,
-                channels,
-                [PregelTaskWrites((), INPUT, null_writes, [])],
-                None,
-                self.trigger_to_nodes,
-            )
+        apply_null_writes(
+            saved.checkpoint,
+            channels,
+            saved.pending_writes or [],
+            None,
+            self.trigger_to_nodes,
+        )
         if live and saved.pending_writes:
             for tid, status in read_task_statuses(saved.pending_writes).items():
                 if tid in next_tasks:
@@ -1467,16 +1464,13 @@ class Pregel(
                     config, subgraphs=True
                 )
         # apply pending writes
-        if null_writes := [
-            w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
-        ]:
-            apply_writes(
-                saved.checkpoint,
-                channels,
-                [PregelTaskWrites((), INPUT, null_writes, [])],
-                None,
-                self.trigger_to_nodes,
-            )
+        apply_null_writes(
+            saved.checkpoint,
+            channels,
+            saved.pending_writes or [],
+            None,
+            self.trigger_to_nodes,
+        )
         if live and saved.pending_writes:
             for tid, status in read_task_statuses(saved.pending_writes).items():
                 if tid in next_tasks:
@@ -1768,18 +1762,13 @@ class Pregel(
                         manager=None,
                     )
                     # apply null writes
-                    if null_writes := [
-                        w[1:]
-                        for w in saved.pending_writes or []
-                        if w[0] == NULL_TASK_ID
-                    ]:
-                        updated_channels |= apply_writes(
-                            checkpoint,
-                            channels,
-                            [PregelTaskWrites((), INPUT, null_writes, [])],
-                            checkpointer.get_next_version,
-                            self.trigger_to_nodes,
-                        )
+                    updated_channels |= apply_null_writes(
+                        checkpoint,
+                        channels,
+                        saved.pending_writes or [],
+                        checkpointer.get_next_version,
+                        self.trigger_to_nodes,
+                    )
                     # apply writes from tasks that already finished
                     for tid, status in read_task_statuses(
                         saved.pending_writes or []
@@ -2273,18 +2262,13 @@ class Pregel(
                         manager=None,
                     )
                     # apply null writes
-                    if null_writes := [
-                        w[1:]
-                        for w in saved.pending_writes or []
-                        if w[0] == NULL_TASK_ID
-                    ]:
-                        updated_channels |= apply_writes(
-                            checkpoint,
-                            channels,
-                            [PregelTaskWrites((), INPUT, null_writes, [])],
-                            checkpointer.get_next_version,
-                            self.trigger_to_nodes,
-                        )
+                    updated_channels |= apply_null_writes(
+                        checkpoint,
+                        channels,
+                        saved.pending_writes or [],
+                        checkpointer.get_next_version,
+                        self.trigger_to_nodes,
+                    )
                     # apply writes from tasks that already finished
                     for tid, status in read_task_statuses(
                         saved.pending_writes or []

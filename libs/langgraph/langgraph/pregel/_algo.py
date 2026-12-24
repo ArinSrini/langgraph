@@ -50,7 +50,9 @@ from langgraph._internal._constants import (
     CONFIG_KEY_THREAD_ID,
     ERROR,
     ERROR_SOURCE_NODE,
+    INPUT,
     INTERRUPT,
+    NEXT_COMMAND,
     NO_WRITES,
     NS_END,
     NS_SEP,
@@ -341,6 +343,48 @@ def apply_writes(
                     updated_channels.add(chan)
 
     # Return managed values writes to be applied externally
+    return updated_channels
+
+
+def apply_null_writes(
+    checkpoint: Checkpoint,
+    channels: Mapping[str, BaseChannel],
+    pending_writes: Iterable[PendingWrite],
+    get_next_version: GetNextVersion | None,
+    trigger_to_nodes: Mapping[str, Sequence[str]],
+) -> set[str]:
+    """Apply the `NULL_TASK_ID` writes in `pending_writes`, one `Command` at a time.
+
+    A paused checkpoint keeps the writes of every `Command` sent to it until its
+    superstep finishes. Those came one after the other, so a later one updates
+    the value an earlier one left, where two tasks of a superstep would conflict.
+
+    Returns:
+        Set of channels that were updated.
+    """
+    topic_writes: list[tuple[str, Any]] = []
+    commands: list[list[tuple[str, Any]]] = [[]]
+    for task_id, chan, value in pending_writes:
+        if task_id != NULL_TASK_ID:
+            continue
+        if chan == NEXT_COMMAND:
+            commands.append([])
+        elif isinstance(channels.get(chan), Topic):
+            # A Topic (which `Send`s go to) starts empty on every update, and the
+            # superstep still needs what the earlier Commands published.
+            topic_writes.append((chan, value))
+        else:
+            commands[-1].append((chan, value))
+    updated_channels: set[str] = set()
+    for writes in (topic_writes, *commands):
+        if writes:
+            updated_channels |= apply_writes(
+                checkpoint,
+                channels,
+                [PregelTaskWrites((), INPUT, writes, [])],
+                get_next_version,
+                trigger_to_nodes,
+            )
     return updated_channels
 
 

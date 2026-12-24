@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 import pytest
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from typing_extensions import TypedDict
 
 from langgraph._internal._constants import (
@@ -24,10 +25,19 @@ from langgraph._internal._constants import (
     RESUME,
     RETURN,
 )
+from langgraph.channels.delta import DeltaChannel
+from langgraph.errors import InvalidUpdateError
 from langgraph.func import entrypoint, task
 from langgraph.graph import END, START, StateGraph
 from langgraph.pregel._task_status import read_task_statuses
-from langgraph.types import Command, Durability, Interrupt, Send, interrupt
+from langgraph.types import (
+    Command,
+    Durability,
+    Interrupt,
+    Overwrite,
+    Send,
+    interrupt,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -193,6 +203,176 @@ def test_resume_with_update_applies_the_update_once(
 
     assert sorted(result["log"]) == ["a:123", "u1", "u2", "u3"]
     assert sorted(graph.get_state(config).values["log"]) == sorted(result["log"])
+
+
+def _ask_three_times(checkpointer: BaseCheckpointSaver, schema: type = State):
+    def ask(_: Any) -> dict[str, list[str]]:
+        answers = [interrupt(str(question)) for question in range(1, 4)]
+        return {"log": ["a:" + "".join(answers)]}
+
+    def sent(line: Any) -> dict[str, list[str]]:
+        return {"log": [line]}
+
+    return (
+        StateGraph(schema)
+        .add_node("ask", ask)
+        .add_node("sent", sent)
+        .add_edge(START, "ask")
+        .compile(checkpointer=checkpointer)
+    )
+
+
+def test_later_command_replaces_a_plain_key(
+    sync_checkpointer: BaseCheckpointSaver, durability: Durability
+) -> None:
+    graph = _ask_three_times(sync_checkpointer)
+    config = _config()
+
+    graph.invoke({"count": 0}, config, durability=durability)
+    for i in range(1, 4):
+        result = graph.invoke(
+            Command(resume=str(i), update={"count": i}), config, durability=durability
+        )
+        assert result["count"] == i
+        assert graph.get_state(config).values["count"] == i
+
+    assert result == {"count": 3, "log": ["a:123"]}
+
+
+async def test_later_command_replaces_a_plain_key_async(
+    async_checkpointer: BaseCheckpointSaver, durability: Durability
+) -> None:
+    graph = _ask_three_times(async_checkpointer)
+    config = _config()
+
+    await graph.ainvoke({"count": 0}, config, durability=durability)
+    for i in range(1, 4):
+        result = await graph.ainvoke(
+            Command(resume=str(i), update={"count": i}), config, durability=durability
+        )
+        assert result["count"] == i
+        assert (await graph.aget_state(config)).values["count"] == i
+
+    assert result == {"count": 3, "log": ["a:123"]}
+
+
+def _extend(state: list[str], writes: list[list[str]]) -> list[str]:
+    return [*state, *(item for write in writes for item in write)]
+
+
+class DeltaState(TypedDict, total=False):
+    log: Annotated[list[str], DeltaChannel(_extend)]
+
+
+@pytest.mark.parametrize("schema", [State, DeltaState])
+@pytest.mark.parametrize(
+    "logs, expected",
+    [
+        ([["1"], ["2"], ["3"]], ["0", "1", "2", "3"]),
+        ([Overwrite(["1"]), ["2"], ["3"]], ["1", "2", "3"]),
+        ([["1"], Overwrite(["2"]), ["3"]], ["2", "3"]),
+        ([Overwrite(["1"]), Overwrite(["2"]), ["3"]], ["2", "3"]),
+    ],
+)
+def test_later_command_updates_what_an_earlier_one_left(
+    sync_checkpointer: BaseCheckpointSaver,
+    durability: Durability,
+    schema: type,
+    logs: list[Any],
+    expected: list[str],
+) -> None:
+    graph = _ask_three_times(sync_checkpointer, schema)
+    config = _config()
+
+    result = graph.invoke({"log": ["0"]}, config, durability=durability)
+    for i, log in enumerate(logs, 1):
+        result = graph.invoke(
+            Command(resume=str(i), update={"log": log}), config, durability=durability
+        )
+
+    assert result["log"] == [*expected, "a:123"]
+    assert graph.get_state(config).values["log"] == result["log"]
+
+
+def test_sends_of_every_command_run_once(
+    sync_checkpointer: BaseCheckpointSaver, durability: Durability
+) -> None:
+    graph = _ask_three_times(sync_checkpointer)
+    config = _config()
+
+    graph.invoke({"count": 0}, config, durability=durability)
+    for i in range(1, 4):
+        result = graph.invoke(
+            Command(
+                resume=str(i),
+                update={"count": i},
+                goto=Send("sent", f"s{i}"),
+            ),
+            config,
+            durability=durability,
+        )
+
+    assert result["count"] == 3
+    assert sorted(result["log"]) == ["a:123", "s1", "s2", "s3"]
+
+
+def test_one_command_still_cannot_set_a_plain_key_twice() -> None:
+    graph = _ask_three_times(InMemorySaver())
+    config = _config()
+
+    graph.invoke({"count": 0}, config)
+    graph.invoke(Command(resume="1", update={"count": 1}), config)
+    with pytest.raises(InvalidUpdateError, match="only one value per step"):
+        graph.invoke(Command(resume="2", update=[("count", 2), ("count", 3)]), config)
+
+
+def test_command_replaces_a_plain_key_when_it_forks(
+    sync_checkpointer: BaseCheckpointSaver, durability: Durability
+) -> None:
+    graph = _ask_three_times(sync_checkpointer)
+    config = _config()
+
+    graph.invoke({"count": 0}, config, durability=durability)
+    graph.invoke(
+        Command(resume="1", update={"count": 1}), config, durability=durability
+    )
+    paused = graph.get_state(config).config
+    result = graph.invoke(Command(update={"count": 2}), paused, durability=durability)
+
+    assert result["count"] == 2
+    assert graph.get_state(config).values["count"] == 2
+
+
+def test_clearing_a_thread_keeps_the_last_command_update(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    graph = _ask_three_times(sync_checkpointer)
+    config = _config()
+
+    graph.invoke({"count": 0}, config)
+    for i in range(1, 3):
+        graph.invoke(Command(resume=str(i), update={"count": i}), config)
+    graph.update_state(config, None, as_node=END)
+
+    state = graph.get_state(config)
+    assert state.values["count"] == 2
+    assert state.next == ()
+
+
+async def test_clearing_a_thread_keeps_the_last_command_update_async(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    graph = _ask_three_times(async_checkpointer)
+    config = _config()
+
+    await graph.ainvoke({"count": 0}, config)
+    for i in range(1, 3):
+        await graph.ainvoke(Command(resume=str(i), update={"count": i}), config)
+    await graph.aupdate_state(config, None, as_node=END)
+
+    state = await graph.aget_state(config)
+    assert state.values["count"] == 2
+    assert state.next == ()
 
 
 @pytest.mark.parametrize("checkpoint_id", ["none", "head"])

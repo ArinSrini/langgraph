@@ -56,6 +56,7 @@ from langgraph._internal._constants import (
     ERROR_SOURCE_NODE,
     INPUT,
     INTERRUPT,
+    NEXT_COMMAND,
     NS_END,
     NS_SEP,
     NULL_TASK_ID,
@@ -89,6 +90,7 @@ from langgraph.pregel._algo import (
     Call,
     GetNextVersion,
     PregelTaskWrites,
+    apply_null_writes,
     apply_writes,
     checkpoint_null_version,
     increment,
@@ -514,9 +516,14 @@ class PregelLoop:
             # last: a resume saved ahead of an update would move it to a new
             # slot once the list is saved again, and it would apply twice.
             writes = sorted(writes, key=lambda w: w[0] in WRITES_IDX_MAP)
-            writes_to_save: WritesT = [
+            earlier_writes = [
                 w[1:] for w in self.checkpoint_pending_writes if w[0] == task_id
-            ] + list(writes)
+            ]
+            # An earlier `Command` wrote to this checkpoint too: mark where this
+            # one's writes start, so they apply on top of the earlier ones.
+            if earlier_writes and writes[0][0] not in WRITES_IDX_MAP:
+                writes.insert(0, (NEXT_COMMAND, None))
+            writes_to_save: WritesT = earlier_writes + writes
         else:
             # remove existing writes for this task
             self.checkpoint_pending_writes = [
@@ -1133,20 +1140,19 @@ class PregelLoop:
                 delta_channels_with_pending_writes(self.specs, carried)
             )
         # apply NULL writes
-        if null_writes := [
-            w[1:]
-            for w in (*self.checkpoint_pending_writes, *carried)
-            if w[0] == NULL_TASK_ID
-        ]:
-            null_updated_channels = apply_writes(
-                self.checkpoint,
-                self.channels,
-                [PregelTaskWrites((), INPUT, null_writes, [])],
-                self.checkpointer_get_next_version,
-                self.trigger_to_nodes,
-            )
-            if updated_channels is not None:
-                updated_channels.update(null_updated_channels)
+        null_updated_channels = apply_null_writes(
+            self.checkpoint,
+            self.channels,
+            (
+                *self.checkpoint_pending_writes,
+                (NULL_TASK_ID, NEXT_COMMAND, None),
+                *carried,
+            ),
+            self.checkpointer_get_next_version,
+            self.trigger_to_nodes,
+        )
+        if updated_channels is not None:
+            updated_channels.update(null_updated_channels)
         # proceed past previous checkpoint
         if is_resuming:
             self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
