@@ -295,6 +295,43 @@ async def test_null_chars(saver_name: str, test_data) -> None:
 
 
 @pytest.mark.parametrize("saver_name", ["base", "pool", "pipe"])
+async def test_primitives_jsonb_rejects(saver_name: str) -> None:
+    """A primitive channel value that JSONB can't hold is saved like any other."""
+    values = {
+        "nul": "a\x00b",
+        "nan": float("nan"),
+        "inf": float("inf"),
+        "lone_surrogate": "a\ud83d",
+        # These two fit JSONB, but the serializer can't hold them.
+        "split_pair": "\ud83d\ude00",
+        "big_int": 2**70,
+    }
+    # The serializer replaces lone surrogates, and JSONB joins split pairs.
+    expected = values | {"lone_surrogate": "a?", "split_pair": "\U0001f600"}
+
+    async with _saver(saver_name) as saver:
+        thread = {"configurable": {"thread_id": "thread-1", "checkpoint_ns": ""}}
+        first = empty_checkpoint()
+        first["channel_values"] = values
+        first["channel_versions"] = dict.fromkeys(values, "1")
+        config = await saver.aput(thread, first, {}, first["channel_versions"])
+        # The next checkpoint carries the same values, with no new versions.
+        await saver.aput(config, create_checkpoint(first, None, 1), {}, {})
+
+        saved = [
+            await saver.aget_tuple(thread),
+            *[c async for c in saver.alist(thread)],
+        ]
+        assert len(saved) == 3
+        for tup in saved:
+            loaded = tup.checkpoint["channel_values"]
+            # `repr` because NaN isn't equal to itself.
+            assert {k: repr(v) for k, v in loaded.items()} == {
+                k: repr(v) for k, v in expected.items()
+            }
+
+
+@pytest.mark.parametrize("saver_name", ["base", "pool", "pipe"])
 async def test_pending_sends_migration(saver_name: str) -> None:
     async with _saver(saver_name) as saver:
         config = {

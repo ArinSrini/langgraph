@@ -34,6 +34,7 @@ from langgraph.checkpoint.postgres.base import (
     _build_delta_stage1_sql,
     _build_delta_stage2_sql,
     _DeltaStage2Row,
+    _fits_jsonb,
     _keep_latest,
     _refuse_delta_threads,
 )
@@ -270,14 +271,14 @@ class AsyncPostgresSaver(BasePostgresSaver):
             }
         }
 
-        # inline primitive values in checkpoint table
+        # inline primitive values that fit JSONB in checkpoint table
         # others are stored in blobs table
         blob_values = {}
         for k, v in checkpoint["channel_values"].items():
             if isinstance(v, _DeltaSnapshot):
                 blob_values[k] = copy["channel_values"].pop(k)
                 copy["channel_values"][k] = True
-            elif v is None or isinstance(v, (str, int, float, bool)):
+            elif _fits_jsonb(v):
                 pass
             else:
                 blob_values[k] = copy["channel_values"].pop(k)

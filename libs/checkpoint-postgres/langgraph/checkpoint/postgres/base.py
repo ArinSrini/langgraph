@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 import warnings
 from collections.abc import Generator, Mapping, Sequence
@@ -284,6 +285,24 @@ PRUNE_SUBGRAPH_CALLS_SQL = (
 )
 
 
+def _fits_jsonb(value: Any) -> bool:
+    """Whether `put` can keep a channel value inline in the checkpoint's JSONB.
+
+    Only primitives are inlined. Among those, Postgres rejects non-finite floats
+    and strings that hold U+0000 or a surrogate without its pair.
+    """
+    if isinstance(value, str):
+        try:
+            # Like JSONB, UTF-16 joins split surrogate pairs and rejects lone ones.
+            value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        except UnicodeDecodeError:
+            return False
+        return "\x00" not in value
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return value is None or isinstance(value, (int, bool))
+
+
 def _garbage_blobs(
     freed: Sequence[Mapping[str, Any]], referenced: Sequence[Mapping[str, Any]]
 ) -> dict[str, list[str]]:
@@ -421,13 +440,14 @@ def _build_delta_stage1_sql(
     A stored value for a channel lives in one of two places, because `put`
     splits them:
 
-    * **blob** — non-primitive values (and `_DeltaSnapshot`) are moved to
+    * **blob** — non-primitive values (and `_DeltaSnapshot`), and the few
+      primitives JSONB rejects (see `_fits_jsonb`), are moved to
       `checkpoint_blobs`. `hb_i` ("has blob") probes for one. The probe hits
       that table's primary key `(thread_id, checkpoint_ns, channel, version)`
       exactly, so it is an index lookup per row per channel.
-    * **inline** — `None`, `str`, `int`, `float` and `bool` stay in the
-      checkpoint's own `channel_values` and get no blob row at all. `inline_i`
-      returns that value.
+    * **inline** — every other `None`, `str`, `int`, `float` and `bool` stays in
+      the checkpoint's own `channel_values` and gets no blob row at all.
+      `inline_i` returns that value.
 
     Testing only for a key in `channel_values` (the previous approach) missed
     blob-stored plain values, since `put` leaves an inline marker there for
@@ -693,9 +713,9 @@ class BasePostgresSaver(BaseCheckpointSaver[str]):
         a `DeltaChannelHistory` per requested channel.
 
         A seed comes from the blobs table when the walk found one there, and
-        otherwise from `seed_inline_by_ch` — `put` keeps `None`, `str`, `int`,
-        `float` and `bool` values in the checkpoint's own `channel_values` with
-        no blob row, so those never appear in `stage2_rows`.
+        otherwise from `seed_inline_by_ch` — `put` keeps primitives that fit
+        JSONB in the checkpoint's own `channel_values` with no blob row, so
+        those never appear in `stage2_rows`.
 
         The `seed` key is omitted when the walk reached root without finding a
         stored value, or when the seed blob is sentinel "empty" — in both cases
