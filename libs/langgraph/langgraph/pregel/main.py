@@ -18,6 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from copy import deepcopy
 from dataclasses import is_dataclass, replace
 from datetime import timedelta
 from functools import partial
@@ -1839,6 +1840,14 @@ class Pregel(
                     )
 
                 if input_writes := deque(map_input(self.input_channels, values)):
+                    to_save = _copy_update_writes(self.channels, input_writes, saved)
+                    updated_channels = apply_writes(
+                        checkpoint,
+                        channels,
+                        [PregelTaskWrites((), INPUT, input_writes, [])],
+                        checkpointer.get_next_version,
+                        self.trigger_to_nodes,
+                    )
                     _store_or_fork_delta_writes(
                         checkpointer,
                         config,
@@ -1848,19 +1857,12 @@ class Pregel(
                         [
                             (
                                 str(uuid5(UUID(checkpoint["id"]), INPUT)),
-                                input_writes,
+                                to_save,
                                 None,
                             )
                         ],
                         fork_pending,
                         is_first=is_first,
-                    )
-                    updated_channels = apply_writes(
-                        checkpoint,
-                        channels,
-                        [PregelTaskWrites((), INPUT, input_writes, [])],
-                        checkpointer.get_next_version,
-                        self.trigger_to_nodes,
                     )
                     fork_pending |= delta_channels_overwritten(
                         self.channels, input_writes
@@ -2101,25 +2103,26 @@ class Pregel(
             fork_pending |= delta_channels_overwritten(
                 self.channels, (w for t in run_tasks for w in t.writes)
             )
-            _store_or_fork_delta_writes(
-                checkpointer,
-                config,
-                saved,
-                checkpoint_config,
-                self.channels,
-                [
-                    (task_id, task.writes, task)
-                    for task_id, task in zip(run_task_ids, run_tasks)
-                ],
-                fork_pending,
-                is_first=is_first,
-            )
+            to_save = [
+                (task_id, _copy_update_writes(self.channels, task.writes, saved), task)
+                for task_id, task in zip(run_task_ids, run_tasks)
+            ]
             apply_writes(
                 checkpoint,
                 channels,
                 run_tasks,
                 checkpointer.get_next_version,
                 self.trigger_to_nodes,
+            )
+            _store_or_fork_delta_writes(
+                checkpointer,
+                config,
+                saved,
+                checkpoint_config,
+                self.channels,
+                to_save,
+                fork_pending,
+                is_first=is_first,
             )
             channels_to_snapshot, checkpoint_metadata = (
                 create_checkpoint_plan_for_update_state_api(
@@ -2344,6 +2347,14 @@ class Pregel(
                     )
 
                 if input_writes := deque(map_input(self.input_channels, values)):
+                    to_save = _copy_update_writes(self.channels, input_writes, saved)
+                    updated_channels = apply_writes(
+                        checkpoint,
+                        channels,
+                        [PregelTaskWrites((), INPUT, input_writes, [])],
+                        checkpointer.get_next_version,
+                        self.trigger_to_nodes,
+                    )
                     await _astore_or_fork_delta_writes(
                         checkpointer,
                         config,
@@ -2353,19 +2364,12 @@ class Pregel(
                         [
                             (
                                 str(uuid5(UUID(checkpoint["id"]), INPUT)),
-                                input_writes,
+                                to_save,
                                 None,
                             )
                         ],
                         fork_pending,
                         is_first=is_first,
-                    )
-                    updated_channels = apply_writes(
-                        checkpoint,
-                        channels,
-                        [PregelTaskWrites((), INPUT, input_writes, [])],
-                        checkpointer.get_next_version,
-                        self.trigger_to_nodes,
                     )
                     fork_pending |= delta_channels_overwritten(
                         self.channels, input_writes
@@ -2605,25 +2609,26 @@ class Pregel(
             fork_pending |= delta_channels_overwritten(
                 self.channels, (w for t in run_tasks for w in t.writes)
             )
-            await _astore_or_fork_delta_writes(
-                checkpointer,
-                config,
-                saved,
-                checkpoint_config,
-                self.channels,
-                [
-                    (task_id, task.writes, task)
-                    for task_id, task in zip(run_task_ids, run_tasks)
-                ],
-                fork_pending,
-                is_first=is_first,
-            )
+            to_save = [
+                (task_id, _copy_update_writes(self.channels, task.writes, saved), task)
+                for task_id, task in zip(run_task_ids, run_tasks)
+            ]
             apply_writes(
                 checkpoint,
                 channels,
                 run_tasks,
                 checkpointer.get_next_version,
                 self.trigger_to_nodes,
+            )
+            await _astore_or_fork_delta_writes(
+                checkpointer,
+                config,
+                saved,
+                checkpoint_config,
+                self.channels,
+                to_save,
+                fork_pending,
+                is_first=is_first,
             )
             channels_to_snapshot, checkpoint_metadata = (
                 create_checkpoint_plan_for_update_state_api(
@@ -4351,6 +4356,32 @@ def _task_path_kwarg(put_writes: Callable[..., Any], task: PregelTaskWrites) -> 
 _UpdateWrites = Sequence[tuple[str, Sequence[tuple[str, Any]], PregelTaskWrites | None]]
 
 
+def _copy_update_writes(
+    channels: Mapping[str, BaseChannel | ManagedValueSpec],
+    writes: Sequence[tuple[str, Any]],
+    saved: CheckpointTuple | None,
+) -> list[tuple[str, Any]]:
+    """Return an update's writes, to save once the update has been applied.
+
+    A reducer may change a value it is given, and a DeltaChannel that replays the
+    changed value would apply that change twice, so its writes are copied. No
+    other channel is rebuilt from saved writes, and a new thread saves none. The
+    messages in `writes` get their ids first, in place, as the loop's
+    `put_writes` does.
+    """
+    ensure_message_ids(channels, writes)
+    to_save: list[tuple[str, Any]] = []
+    for channel, value in writes:
+        if saved is not None and isinstance(channels.get(channel), DeltaChannel):
+            try:
+                value = deepcopy(value)
+            except Exception:
+                # some values can be saved but not copied
+                pass
+        to_save.append((channel, value))
+    return to_save
+
+
 def _store_or_fork_delta_writes(
     checkpointer: BaseCheckpointSaver,
     config: RunnableConfig,
@@ -4370,11 +4401,12 @@ def _store_or_fork_delta_writes(
     them too, so the new checkpoint snapshots those channels instead. `writes`
     holds `(task_id, writes, task)` per task; `task` is `None` for input. A
     task's `PUSH` writes are left out: the update saves them on the checkpoint
-    it creates. The messages in `writes` get their ids first, in place, as the
-    loop's `put_writes` does, so pass the writes the update then applies.
+    it creates.
+
+    Call this once the update has been applied. Writes saved for an update that
+    is then rejected stay on the checkpoint, where they make a pending task look
+    finished or take the place of the next input's.
     """
-    for _, task_writes, _ in writes:
-        ensure_message_ids(channels, task_writes)
     if saved is None:
         return
     if is_first and checkpoint_superseded(checkpointer, config, saved):
@@ -4407,8 +4439,6 @@ async def _astore_or_fork_delta_writes(
     is_first: bool,
 ) -> None:
     """Async `_store_or_fork_delta_writes`."""
-    for _, task_writes, _ in writes:
-        ensure_message_ids(channels, task_writes)
     if saved is None:
         return
     if is_first and await acheckpoint_superseded(checkpointer, config, saved):
