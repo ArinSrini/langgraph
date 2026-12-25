@@ -2,12 +2,14 @@ import math
 import os
 import random
 import re
+import sqlite3
 import tempfile
 import time
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
@@ -1495,3 +1497,165 @@ def test_batch_allows_empty_search_prefix_and_listing_wildcards(
 
     assert [item.namespace for item in found] == [("foo", "bar")]
     assert listed == [("foo", "bar")]
+
+
+VECTORS_SQL = "SELECT prefix, key, field_name FROM store_vectors ORDER BY 1, 2, 3"
+
+
+def _stored_vectors(db: str | Path) -> list[tuple[str, str, str]]:
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute(VECTORS_SQL).fetchall()
+
+
+def _vector_index(fake_embeddings: CharacterEmbeddings) -> SqliteIndexConfig:
+    return {
+        "dims": fake_embeddings.dims,
+        "embed": fake_embeddings,
+        "text_fields": ["text", "note"],
+    }
+
+
+def _create_db_with_orphans(db: Path, index: SqliteIndexConfig) -> None:
+    """Write a database from before vectors were removed with their item."""
+    with SqliteStore.from_conn_string(str(db), index=index) as store:
+        for namespace in (("a",), ("a", "b"), ("ab",)):
+            for key in ("k", "k2"):
+                store.put(namespace, key, {"text": "hello", "note": "world"})
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("DROP TRIGGER IF EXISTS store_vectors_delete")
+        conn.execute("DELETE FROM vector_migrations WHERE v > 0")
+        conn.execute("DELETE FROM store WHERE prefix = 'a' AND key = 'k'")
+    assert ("a", "k", "text") in _stored_vectors(db)
+
+
+KEPT_VECTORS = [
+    (prefix, key, field)
+    for prefix, key in [
+        ("a", "k2"),
+        ("a.b", "k"),
+        ("a.b", "k2"),
+        ("ab", "k"),
+        ("ab", "k2"),
+    ]
+    for field in ("note", "text")
+]
+
+
+def test_vectors_are_removed_with_their_item(
+    tmp_path: Path, fake_embeddings: CharacterEmbeddings
+) -> None:
+    db = tmp_path / "store.sqlite"
+    with SqliteStore.from_conn_string(
+        str(db), index=_vector_index(fake_embeddings)
+    ) as store:
+        for key in ("deleted", "batch_deleted", "expired", "kept"):
+            store.put(("test",), key, {"text": key})
+        store.put(("test", "nested"), "deleted", {"text": "kept"})
+
+        store.delete(("test",), "deleted")
+        store.batch([PutOp(("test",), "batch_deleted", None)])
+        store.conn.execute(
+            "UPDATE store SET expires_at = '2000-01-01' WHERE key = 'expired'"
+        )
+        assert store.sweep_ttl() == 1
+
+    expected = [("test", "kept", "text"), ("test.nested", "deleted", "text")]
+    assert _stored_vectors(db) == expected
+
+    # A store without an index config removes them too.
+    with SqliteStore.from_conn_string(str(db)) as store:
+        store.delete(("test",), "kept")
+    assert _stored_vectors(db) == expected[1:]
+
+
+def test_overwrite_replaces_vectors(
+    tmp_path: Path, fake_embeddings: CharacterEmbeddings
+) -> None:
+    db = tmp_path / "store.sqlite"
+    namespace = ("test",)
+    with SqliteStore.from_conn_string(
+        str(db), index=_vector_index(fake_embeddings)
+    ) as store:
+        store.put(namespace, "a", {"parts": ["x", "y"]}, index=["parts[*]"])
+        store.put(namespace, "b", {"text": "x"})
+        store.put(namespace, "a", {"parts": ["z"]}, index=["parts[*]"])
+        assert _stored_vectors(db) == [
+            ("test", "a", "parts[*]"),
+            ("test", "b", "text"),
+        ]
+
+        store.put(namespace, "a", {"text": "x"}, index=False)
+        assert [item.key for item in store.search(namespace, query="x")] == ["b"]
+
+    # Without an index config the store can't re-embed, so it keeps what is there.
+    with SqliteStore.from_conn_string(str(db)) as store:
+        store.put(namespace, "b", {"text": "x", "tag": 1})
+    assert _stored_vectors(db) == [("test", "b", "text")]
+
+
+@pytest.mark.parametrize("isolation_level", [None, "DEFERRED"])
+def test_setup_removes_only_orphaned_vectors(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+    isolation_level: Literal["DEFERRED"] | None,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    _create_db_with_orphans(db, _vector_index(fake_embeddings))
+    for _ in range(2):
+        with closing(sqlite3.connect(db, isolation_level=isolation_level)) as conn:
+            store = SqliteStore(conn, index=_vector_index(fake_embeddings))
+            store.setup()
+            assert not conn.in_transaction
+            assert _stored_vectors(db) == KEPT_VECTORS
+            # The reused key must not inherit the deleted item's vectors.
+            store.put(("a",), "k", {"text": "hello"}, index=False)
+            assert _stored_vectors(db) == KEPT_VECTORS
+            assert len(store.search(("a",), query="hello")) == 3
+            store.delete(("a",), "k")
+
+
+def test_read_only_database_with_orphaned_vectors_is_searchable(
+    tmp_path: Path, fake_embeddings: CharacterEmbeddings
+) -> None:
+    db = tmp_path / "store.sqlite"
+    _create_db_with_orphans(db, _vector_index(fake_embeddings))
+    uri = f"file:{db}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as conn:
+        store = SqliteStore(conn, index=_vector_index(fake_embeddings))
+        assert len(store.search(("a",), query="hello")) == 3
+
+
+def test_caller_foreign_keys_stay_unenforced(
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE orders (user_id REFERENCES users(id) ON DELETE CASCADE)"
+        )
+        conn.execute("INSERT INTO users VALUES (1)")
+        conn.execute("INSERT INTO orders VALUES (1)")
+        store = SqliteStore(conn, index=_vector_index(fake_embeddings))
+        store.put(("test",), "a", {"text": "x"})
+        store.delete(("test",), "a")
+
+        conn.execute("DELETE FROM users")
+        assert conn.execute("SELECT count(*) FROM orders").fetchone() == (1,)
+        assert conn.execute(VECTORS_SQL).fetchall() == []
+
+
+def test_failed_batch_keeps_vectors(
+    tmp_path: Path, fake_embeddings: CharacterEmbeddings
+) -> None:
+    db = tmp_path / "store.sqlite"
+    with SqliteStore.from_conn_string(
+        str(db), index=_vector_index(fake_embeddings)
+    ) as store:
+        store.put(("test",), "a", {"text": "x"})
+        embed = store.embeddings.embed_documents
+        store.embeddings.embed_documents = lambda texts: embed(texts)[:-1]
+        with pytest.raises(sqlite3.ProgrammingError):
+            store.put(("test",), "a", {"text": "y"})
+
+        assert _stored_vectors(db) == [("test", "a", "text")]
+        assert store.get(("test",), "a").value == {"text": "x"}

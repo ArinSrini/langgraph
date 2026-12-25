@@ -1,11 +1,14 @@
 import asyncio
 import os
+import sqlite3
 import tempfile
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable
 from contextlib import asynccontextmanager
-from typing import cast
+from pathlib import Path
+from typing import Literal, cast
 
+import aiosqlite
 import pytest
 from langgraph.store.base import (
     GetOp,
@@ -19,7 +22,13 @@ from langgraph.store.base import (
 
 from langgraph.store.sqlite import AsyncSqliteStore
 from langgraph.store.sqlite.base import SqliteIndexConfig
-from tests.test_store import CharacterEmbeddings
+from tests.test_store import (
+    KEPT_VECTORS,
+    CharacterEmbeddings,
+    _create_db_with_orphans,
+    _stored_vectors,
+    _vector_index,
+)
 
 
 @pytest.fixture(scope="function", params=["memory", "file"])
@@ -809,3 +818,155 @@ async def test_sync_methods_reject_invalid_namespace_labels(
 
     item = await store.aget(("foo", "bar"), "key")
     assert item is not None and item.value == {"original": True}
+
+
+async def test_vectors_are_removed_with_their_item(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    async with AsyncSqliteStore.from_conn_string(
+        str(db), index=_vector_index(fake_embeddings)
+    ) as store:
+        for key in ("deleted", "batch_deleted", "expired", "kept"):
+            await store.aput(("test",), key, {"text": key})
+
+        await store.adelete(("test",), "deleted")
+        await store.abatch([PutOp(("test",), "batch_deleted", None)])
+        await store.conn.execute(
+            "UPDATE store SET expires_at = '2000-01-01' WHERE key = 'expired'"
+        )
+        assert await store.sweep_ttl() == 1
+
+    assert _stored_vectors(db) == [("test", "kept", "text")]
+
+
+async def test_overwrite_replaces_vectors(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    namespace = ("test",)
+    async with AsyncSqliteStore.from_conn_string(
+        str(db), index=_vector_index(fake_embeddings)
+    ) as store:
+        await store.aput(namespace, "a", {"parts": ["x", "y"]}, index=["parts[*]"])
+        await store.aput(namespace, "b", {"text": "x"})
+        await store.aput(namespace, "a", {"parts": ["z"]}, index=["parts[*]"])
+        assert _stored_vectors(db) == [
+            ("test", "a", "parts[*]"),
+            ("test", "b", "text"),
+        ]
+
+        await store.aput(namespace, "a", {"text": "x"}, index=False)
+        assert [i.key for i in await store.asearch(namespace, query="x")] == ["b"]
+
+
+@pytest.mark.parametrize("isolation_level", [None, "DEFERRED"])
+async def test_setup_removes_only_orphaned_vectors(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+    isolation_level: Literal["DEFERRED"] | None,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    _create_db_with_orphans(db, _vector_index(fake_embeddings))
+    for _ in range(2):
+        async with aiosqlite.connect(db, isolation_level=isolation_level) as conn:
+            store = AsyncSqliteStore(conn, index=_vector_index(fake_embeddings))
+            await store.setup()
+            assert not conn.in_transaction
+            assert _stored_vectors(db) == KEPT_VECTORS
+            await store.aput(("a",), "k", {"text": "hello"}, index=False)
+            assert _stored_vectors(db) == KEPT_VECTORS
+            await store.adelete(("a",), "k")
+
+
+async def test_read_only_database_with_orphaned_vectors_is_searchable(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    _create_db_with_orphans(db, _vector_index(fake_embeddings))
+    uri = f"file:{db}?mode=ro"
+    async with aiosqlite.connect(uri, uri=True, isolation_level=None) as conn:
+        store = AsyncSqliteStore(conn, index=_vector_index(fake_embeddings))
+        assert len(await store.asearch(("a",), query="hello")) == 3
+
+
+async def test_setup_leaves_caller_transaction_open(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    index = _vector_index(fake_embeddings)
+    _create_db_with_orphans(db, index)
+    async with aiosqlite.connect(db) as conn:
+        await conn.execute("CREATE TABLE app (id)")
+        await conn.execute("INSERT INTO app VALUES (1)")
+        await AsyncSqliteStore(conn, index=index).setup()
+        await conn.rollback()
+        async with conn.execute("SELECT count(*) FROM app") as cur:
+            assert await cur.fetchone() == (0,)
+
+    # The rollback undid the migration as well, so the next setup runs it again.
+    async with AsyncSqliteStore.from_conn_string(str(db), index=index) as store:
+        await store.setup()
+    assert _stored_vectors(db) == KEPT_VECTORS
+
+
+async def test_failed_batch_keeps_vectors(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    async with AsyncSqliteStore.from_conn_string(
+        str(db), index=_vector_index(fake_embeddings)
+    ) as store:
+        await store.aput(("test",), "a", {"text": "x"})
+        await store.conn.execute(
+            "CREATE TEMP TRIGGER fail BEFORE INSERT ON store_vectors "
+            "BEGIN SELECT RAISE(ABORT, 'failed'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="failed"):
+            await store.aput(("test",), "a", {"text": "y"})
+
+        assert _stored_vectors(db) == [("test", "a", "text")]
+        item = await store.aget(("test",), "a")
+        assert item is not None and item.value == {"text": "x"}
+
+
+async def test_setup_does_not_commit_a_later_transaction(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    index = _vector_index(fake_embeddings)
+    async with AsyncSqliteStore.from_conn_string(str(db), index=index) as store:
+        await store.setup()
+    async with aiosqlite.connect(db) as conn:
+        await conn.execute("CREATE TABLE app (id)")
+        setup = asyncio.create_task(AsyncSqliteStore(conn, index=index).setup())
+        await asyncio.sleep(0)  # setup() has started
+        await conn.execute("INSERT INTO app VALUES (1)")
+        await setup
+        await conn.rollback()
+        async with conn.execute("SELECT count(*) FROM app") as cur:
+            assert await cur.fetchone() == (0,)
+
+
+async def test_setup_undone_by_caller_runs_again(
+    tmp_path: Path,
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    db = tmp_path / "store.sqlite"
+    async with AsyncSqliteStore.from_conn_string(str(db)) as store:
+        await store.setup()
+    async with aiosqlite.connect(db) as conn:
+        await conn.execute("CREATE TABLE app (id)")
+        await conn.execute("INSERT INTO app VALUES (1)")
+        store = AsyncSqliteStore(conn, index=_vector_index(fake_embeddings))
+        await store.setup()
+        await conn.rollback()
+
+        await store.aput(("test",), "a", {"text": "x"})
+        assert _stored_vectors(db) == [("test", "a", "text")]

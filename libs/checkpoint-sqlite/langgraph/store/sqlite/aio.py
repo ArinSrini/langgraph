@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
@@ -151,6 +152,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
         async with self.lock:
             if self.is_setup:
                 return
+            in_transaction = self.conn.in_transaction
 
             # list_namespaces needs segment-aware matching, which SQLite cannot
             # express in LIKE or GLOB. Registered here rather than in __init__
@@ -213,12 +215,24 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
                 for v, sql in enumerate(
                     self.VECTOR_MIGRATIONS[version + 1 :], start=version + 1
                 ):
-                    await self.conn.executescript(sql)
+                    try:
+                        # executescript would commit the caller's transaction
+                        await self.conn.execute(sql)
+                    except sqlite3.OperationalError as e:
+                        # Only the first migration is needed to read
+                        if v == 0 or "readonly database" not in str(e):
+                            raise
+                        break
+                    # Another process may have recorded the version already
                     await self.conn.execute(
-                        "INSERT INTO vector_migrations (v) VALUES (?)", (v,)
+                        "INSERT OR IGNORE INTO vector_migrations (v) VALUES (?)", (v,)
                     )
+                    if not in_transaction:
+                        # Outside autocommit mode the INSERT opened a transaction
+                        await self.conn.commit()
 
-            self.is_setup = True
+            # A caller that rolls back undoes the migrations, so check again
+            self.is_setup = not in_transaction
 
     @asynccontextmanager
     async def _cursor(
@@ -241,9 +255,14 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
             async with self.conn.cursor() as cur:
                 try:
                     yield cur
-                finally:
-                    if transaction:
-                        await self.conn.execute("COMMIT")
+                except BaseException:
+                    # Committing here would keep the removal of an item's old
+                    # vectors without the new ones
+                    if transaction and self.conn.in_transaction:
+                        await self.conn.execute("ROLLBACK")
+                    raise
+                if transaction:
+                    await self.conn.execute("COMMIT")
 
     async def sweep_ttl(self) -> int:
         """Delete expired store items based on TTL.

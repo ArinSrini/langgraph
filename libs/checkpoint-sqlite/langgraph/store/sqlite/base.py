@@ -85,6 +85,23 @@ CREATE TABLE IF NOT EXISTS store_vectors (
     FOREIGN KEY (prefix, key) REFERENCES store(prefix, key) ON DELETE CASCADE
 );
 """,
+    """
+-- SQLite only applies the cascade above under PRAGMA foreign_keys, which would
+-- also start enforcing the caller's own foreign keys on a shared connection.
+CREATE TRIGGER IF NOT EXISTS store_vectors_delete AFTER DELETE ON store
+BEGIN
+    DELETE FROM store_vectors WHERE prefix = OLD.prefix AND key = OLD.key;
+END;
+""",
+    """
+-- Remove vectors of items that were deleted before the trigger existed. Going
+-- through rowid finds them in the indexes, without reading every embedding.
+DELETE FROM store_vectors WHERE rowid IN (
+    SELECT v.rowid FROM store_vectors v WHERE NOT EXISTS (
+        SELECT 1 FROM store s WHERE s.prefix = v.prefix AND s.key = v.key
+    )
+);
+""",
 ]
 
 
@@ -424,6 +441,20 @@ class BaseSqliteStore:
                 VALUES {values_str}
             """
             queries.append((query, insertion_params))
+
+            if self.index_config:
+                # The new value may index fewer fields than the old one, or none
+                placeholders = ",".join(["(?, ?)"] * len(inserts))
+                queries.append(
+                    (
+                        f"DELETE FROM store_vectors WHERE (prefix, key) IN (VALUES {placeholders})",
+                        [
+                            param
+                            for op in inserts
+                            for param in (_namespace_to_text(op.namespace), op.key)
+                        ],
+                    )
+                )
 
             if vector_values:
                 values_str = ",".join(vector_values)
@@ -1056,9 +1087,15 @@ class SqliteStore(BaseSqliteStore, BaseStore):
             cur = self.conn.cursor()
             try:
                 yield cur
-            finally:
                 if transaction:
                     self.conn.execute("COMMIT")
+            except BaseException:
+                # Committing here would keep the removal of an item's old vectors
+                # without the new ones
+                if transaction and self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            finally:
                 cur.close()
 
     def setup(self) -> None:
@@ -1123,10 +1160,18 @@ class SqliteStore(BaseSqliteStore, BaseStore):
                 for v, sql in enumerate(
                     self.VECTOR_MIGRATIONS[version + 1 :], start=version + 1
                 ):
-                    self.conn.executescript(sql)
-                    self.conn.execute(
-                        "INSERT INTO vector_migrations (v) VALUES (?)", (v,)
-                    )
+                    try:
+                        # Record the version in the same script, so that no
+                        # transaction stays open outside autocommit mode. Another
+                        # process may have recorded it already.
+                        self.conn.executescript(
+                            f"{sql}INSERT OR IGNORE INTO vector_migrations VALUES ({v});"
+                        )
+                    except sqlite3.OperationalError as e:
+                        # Only the first migration is needed to read
+                        if v == 0 or "readonly database" not in str(e):
+                            raise
+                        break
 
             self.is_setup = True
 
